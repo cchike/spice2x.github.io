@@ -377,7 +377,8 @@ void rawinput::RawInputManager::input_hwnd_create() {
                     direct_input.reset();
                     continue;
                 }
-                if (ready == WAIT_OBJECT_0) {
+                // Windows can report queued messages even when the read event is also signaled.
+                if (ready == WAIT_OBJECT_0 || WaitForSingleObject(event, 0) == WAIT_OBJECT_0) {
                     receive_direct_input();
                 }
                 if (!PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
