@@ -242,6 +242,7 @@ namespace launcher {
             MidiAlgoVer,
             MidiNoteSustain,
             DDRP4IOBufferMode,
+            DDRMDXFEmulation,
             InputRequiresFocus,
             NostalgiaPoke,
             ForceBackBufferCount,

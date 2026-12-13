@@ -2312,6 +2312,18 @@ static const std::vector<OptionDefinition> OPTION_DEFINITIONS = {
         },
     },
     {
+        // DDRMDXFEmulation
+        .title = "DDR MDXF Emulation",
+        .name = "ddrmdxfemu",
+        .desc =
+            "Emulate MDXF for pad input via spicecfg when using -exec with real cabinet hardware.\n\n"
+            "Use this to play with external controllers while keeping real cabinet I/O.\n\n"
+            "Requires arkmdxp4.dll.",
+        .type = OptionType::Bool,
+        .game_name = "Dance Dance Revolution",
+        .category = "Game Options (Advanced)",
+    },
+    {
         // InputRequiresFocus
         .title = "Input Requires Focus",
         .name = "inputfocus",
