@@ -64,6 +64,234 @@ void rawinput::set_midi_algorithm(rawinput::MidiNoteAlgorithm new_algo) {
     log_info("rawinput", "using MIDI algorithm: {}", s);
 }
 
+namespace rawinput {
+
+    // The input window thread owns this read and is the only writer for this HID collection.
+    struct DirectHidInput {
+        HANDLE file = INVALID_HANDLE_VALUE;
+        OVERLAPPED read {};
+        std::vector<BYTE> report;
+        size_t device_index = 0;
+        HANDLE raw_handle = nullptr;
+        bool pending = false;
+        bool active = false;
+
+        bool submit() {
+            DWORD bytes;
+            pending = ReadFile(file, report.data(), static_cast<DWORD>(report.size()), &bytes, &read)
+                    || GetLastError() == ERROR_IO_PENDING;
+            return pending;
+        }
+
+        ~DirectHidInput() {
+            if (pending) {
+                CancelIo(file);
+                DWORD bytes;
+                GetOverlappedResult(file, &read, &bytes, TRUE);
+            }
+            if (read.hEvent) {
+                CloseHandle(read.hEvent);
+            }
+            if (file != INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+            }
+        }
+    };
+
+    static constexpr UINT WM_ENABLE_MDXF_DIRECT_INPUT = WM_APP + 1;
+}
+
+static void update_input_rate(rawinput::Device &device, double input_time) {
+    // update hz
+    double diff_time = input_time - device.input_time;
+    if (diff_time > 0.0001) {
+        device.input_hz = 1.f / diff_time;
+        device.input_hz_max = MAX(device.input_hz_max, device.input_hz);
+        device.input_time = input_time;
+    }
+}
+
+static void parse_hid_report(rawinput::Device &device, BYTE *report, DWORD size, double input_time) {
+    // buttons
+    for (size_t cap_num = 0; cap_num < device.hidInfo->button_caps_list.size(); cap_num++) {
+        auto &button_caps = device.hidInfo->button_caps_list[cap_num];
+        auto &button_states = device.hidInfo->button_states[cap_num];
+        auto &button_down = device.hidInfo->button_down[cap_num];
+        auto &button_up = device.hidInfo->button_up[cap_num];
+
+        // get button count
+        int button_count = button_caps.Range.UsageMax - button_caps.Range.UsageMin + 1;
+        if (button_count <= 0) {
+            continue;
+        }
+
+        // get usages
+        auto usages_length = static_cast<ULONG>(button_count);
+        std::vector<USAGE> usages(static_cast<size_t>(usages_length));
+        if (HidP_GetUsages(
+                HidP_Input,
+                button_caps.UsagePage,
+                button_caps.LinkCollection,
+                usages.data(),
+                &usages_length,
+                reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
+                reinterpret_cast<PCHAR>(report),
+                size) != HIDP_STATUS_SUCCESS) {
+            continue;
+        }
+
+        // update buttons
+        std::vector<bool> new_states(button_count);
+        for (ULONG usage_num = 0; usage_num < usages_length; usage_num++) {
+            USAGE usage = usages[usage_num] - button_caps.Range.UsageMin;
+
+            // guard against some buggy device sending an event for a usage below `UsageMin`
+            if (usage < button_count) {
+                new_states[usage] = true;
+            }
+        }
+        for (int button_num = 0; button_num < button_count; button_num++) {
+            if (!new_states[button_num] && button_states[button_num]) {
+                device.updated = true;
+                button_states[button_num] = new_states[button_num];
+                button_down[button_num] = input_time;
+            } else if (new_states[button_num] && !button_states[button_num]) {
+                device.updated = true;
+                button_states[button_num] = new_states[button_num];
+                button_up[button_num] = input_time;
+            }
+        }
+    }
+
+    // analogs
+    for (auto cap_num = 0; cap_num < device.hidInfo->caps.NumberInputValueCaps; cap_num++) {
+        auto &value_caps = device.hidInfo->value_caps_list[cap_num];
+
+        // get value
+        LONG value_raw = 0;
+        if (HidP_GetUsageValue(
+                HidP_Input,
+                value_caps.UsagePage,
+                value_caps.LinkCollection,
+                value_caps.Range.UsageMin,
+                reinterpret_cast<ULONG *>(&value_raw),
+                reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
+                reinterpret_cast<CHAR *>(report),
+                size) != HIDP_STATUS_SUCCESS)
+        {
+            continue;
+        }
+
+        // get min and max
+        LONG value_min = value_caps.LogicalMin;
+        LONG value_max = value_caps.LogicalMax;
+
+        // fix sign bits for signed values
+        if (value_caps.LogicalMin < 0 &&
+                value_caps.BitSize > 0 &&
+                value_caps.BitSize <= sizeof(value_caps.LogicalMin) * 8) {
+            auto shift_size = sizeof(value_caps.LogicalMin) * 8 - value_caps.BitSize + 1;
+            value_raw <<= shift_size;
+            value_raw >>= shift_size;
+        }
+
+        float value;
+        // 0x1 == generic desktop, 0x39 == hat switch
+        if (value_caps.UsagePage == 0x1 && value_caps.Range.UsageMin == 0x39) {
+            if (value_min <= value_raw && value_raw <= value_max) {
+                // scale to float; minimum valid value is UP, and increases in clockwise order
+                value = (float) (value_raw - value_min) / (float) (value_max - value_min);
+            } else {
+                // hat switches report an out-of-bounds value to indicate a neutral position, so it
+                // needs special handling; here, we will use a negative value to indicate neutral
+                value = -1.f;
+            }
+        } else {
+            // automatic calibration
+            if (value_raw < value_min) {
+                value_caps.LogicalMin = value_raw;
+                value_min = value_raw;
+            }
+            if (value_raw > value_max) {
+                value_caps.LogicalMax = value_raw;
+                value_max = value_raw;
+            }
+
+            // scale to float
+            value = (float) (value_raw - value_min) / (float) (value_max - value_min);
+        }
+
+        // store value
+        auto &cur_state = device.hidInfo->value_states[cap_num];
+        if (cur_state != value) {
+            device.updated = true;
+            cur_state = value;
+        }
+
+        // store raw value
+        auto &cur_raw_state = device.hidInfo->value_states_raw[cap_num];
+        if (cur_raw_state != value_raw) {
+            device.updated = true;
+            cur_raw_state = value_raw;
+        }
+    }
+
+    // touch screen
+    rawinput::touch::update_input(&device);
+}
+
+void rawinput::RawInputManager::enable_mdxf_direct_input() {
+    PostMessage(input_hwnd, WM_ENABLE_MDXF_DIRECT_INPUT, 0, 0);
+}
+
+void rawinput::RawInputManager::start_direct_input(Device &device) {
+    if (!direct_input_enabled || direct_input || device.type != HID || !device.hidInfo->direct_input_candidate) {
+        return;
+    }
+
+    auto reader = std::make_unique<DirectHidInput>();
+    reader->file = CreateFile(device.name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (reader->file == INVALID_HANDLE_VALUE) {
+        log_warning("rawinput", "DirectHID open failed for {} ({}), using RawInput", device.name, GetLastError());
+        return;
+    }
+
+    reader->read.hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    reader->report.resize(device.hidInfo->caps.InputReportByteLength);
+    reader->device_index = static_cast<size_t>(&device - devices.data());
+    reader->raw_handle = device.handle;
+    if (!reader->read.hEvent || !reader->submit()) {
+        log_warning("rawinput", "DirectHID setup failed for {}, using RawInput", device.name);
+        return;
+    }
+    log_info("rawinput", "DirectHID opened {} ({}-byte input)", device.name, reader->report.size());
+    direct_input = std::move(reader);
+}
+
+void rawinput::RawInputManager::receive_direct_input() {
+    auto &reader = *direct_input;
+    DWORD bytes = 0;
+    const bool complete = GetOverlappedResult(reader.file, &reader.read, &bytes, FALSE);
+    reader.pending = false;
+    if (complete && bytes == reader.report.size()) {
+        const double input_time = get_performance_seconds();
+        auto &device = devices[reader.device_index];
+        {
+            std::lock_guard<std::mutex> lock(*device.mutex);
+            update_input_rate(device, input_time);
+            parse_hid_report(device, reader.report.data(), bytes, input_time);
+        }
+        reader.active = true;
+        mdxf_poll(true);
+        if (reader.submit()) {
+            return;
+        }
+    }
+    log_warning("rawinput", "DirectHID read failed for {}, using RawInput", devices[reader.device_index].name);
+    direct_input.reset();
+}
+
 rawinput::RawInputManager::RawInputManager() {
 
     // create input window and load in devices
@@ -84,7 +312,16 @@ rawinput::RawInputManager::~RawInputManager() {
     log_info("rawinput", "destructor done");
 }
 
+void rawinput::RawInputManager::stop_input() {
+    if (input_thread) {
+        devices_unregister();
+        input_hwnd_destroy();
+    }
+}
+
 void rawinput::RawInputManager::stop() {
+    this->stop_input();
+
     if (this->hotplug) {
 
         // remove hotplug
@@ -92,16 +329,11 @@ void rawinput::RawInputManager::stop() {
         this->hotplug = nullptr;
     }
 
-    // unregister device messages
-    this->devices_unregister();
-
     // stop threads
     this->flush_stop();
     this->output_stop();
 
-    // destruct all devices and input window
     this->devices_destruct();
-    this->input_hwnd_destroy();
 }
 
 void rawinput::RawInputManager::input_hwnd_create() {
@@ -134,14 +366,37 @@ void rawinput::RawInputManager::input_hwnd_create() {
                 this
         );
 
-        // window loop
-        MSG msg;
-        while (GetMessage(&msg, this->input_hwnd, 0, 0) > 0) {
+        // Service a ready HID read before queued input, then give the window a turn.
+        for (;;) {
+            MSG msg;
+            if (direct_input) {
+                HANDLE event = direct_input->read.hEvent;
+                const DWORD ready = MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (ready == WAIT_FAILED) {
+                    log_warning("rawinput", "DirectHID wait failed ({}), using RawInput", GetLastError());
+                    direct_input.reset();
+                    continue;
+                }
+                if (ready == WAIT_OBJECT_0) {
+                    receive_direct_input();
+                }
+                if (!PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    continue;
+                }
+                if (msg.message == WM_QUIT) {
+                    break;
+                }
+            } else if (GetMessage(&msg, nullptr, 0, 0) <= 0) {
+                break;
+            }
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
 
-        DestroyWindow(this->input_hwnd);
+        direct_input.reset();
+        if (IsWindow(this->input_hwnd)) {
+            DestroyWindow(this->input_hwnd);
+        }
         this->input_hwnd = nullptr;
     });
 
@@ -735,6 +990,8 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             // generate HID info
             new_device.hidInfo = new DeviceHIDInfo();
             new_device.hidInfo->handle = hid_handle;
+            new_device.hidInfo->direct_input_candidate = hid_vid == 0x1209 && hid_pid == 0xB196
+                    && caps.UsagePage == 1 && caps.Usage == 4 && caps.InputReportByteLength != 0;
             new_device.hidInfo->caps = caps;
             new_device.hidInfo->attributes = hid_attributes;
             new_device.hidInfo->driver = hid_driver;
@@ -780,6 +1037,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             // destruct and replace
             this->devices_destruct(&prev_device);
             prev_device = new_device;
+            start_direct_input(prev_device);
 
             // notify change
             for (auto &cb : this->callback_change) {
@@ -792,6 +1050,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
 
     // add device to list
     auto &added_device = this->devices.emplace_back(new_device);
+    start_direct_input(added_device);
     if (log) {
         log_info("rawinput", "added device: {} / {}", added_device.desc, added_device.name);
     }
@@ -1411,6 +1670,10 @@ void rawinput::RawInputManager::devices_destruct(Device *device, bool log) {
         log_info("rawinput", "destroying device: {} / {}", device->desc, device->name);
     }
 
+    if (direct_input && direct_input->raw_handle == device->handle) {
+        direct_input.reset();
+    }
+
     // mark as destroyed
     auto device_type = device->type;
     device->type = DESTROYED;
@@ -1478,6 +1741,17 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
             break;
         }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        case WM_ENABLE_MDXF_DIRECT_INPUT: {
+            auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+            ref->direct_input_enabled = true;
+            for (auto &device : ref->devices) {
+                ref->start_direct_input(device);
+            }
+            return 0;
+        }
         case WM_INPUT: {
 
             // get reference
@@ -1508,6 +1782,9 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
             // find device
             HANDLE device_handle = data->header.hDevice;
+            if (ref->direct_input && ref->direct_input->active && ref->direct_input->raw_handle == device_handle) {
+                return DefWindowProc(hWnd, msg, wparam, lParam);
+            }
             for (auto &device : ref->devices_get()) {
 
                 // skip if this is the wrong device
@@ -1521,13 +1798,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                 // lock device
                 device.mutex->lock();
 
-                // update hz
-                double diff_time = input_time - device.input_time;
-                if (diff_time > 0.0001) {
-                    device.input_hz = 1.f / diff_time;
-                    device.input_hz_max = MAX(device.input_hz_max, device.input_hz);
-                    device.input_time = input_time;
-                }
+                update_input_rate(device, input_time);
 
                 // check type
                 switch (device.type) {
@@ -1709,132 +1980,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                         // get HID data
                         auto &data_hid = data->data.hid;
 
-                        // buttons
-                        for (size_t cap_num = 0; cap_num < device.hidInfo->button_caps_list.size(); cap_num++) {
-                            auto &button_caps = device.hidInfo->button_caps_list[cap_num];
-                            auto &button_states = device.hidInfo->button_states[cap_num];
-                            auto &button_down = device.hidInfo->button_down[cap_num];
-                            auto &button_up = device.hidInfo->button_up[cap_num];
-
-                            // get button count
-                            int button_count = button_caps.Range.UsageMax - button_caps.Range.UsageMin + 1;
-                            if (button_count <= 0) {
-                                continue;
-                            }
-
-                            // get usages
-                            auto usages_length = static_cast<ULONG>(button_count);
-                            std::vector<USAGE> usages(static_cast<size_t>(usages_length));
-                            if (HidP_GetUsages(
-                                    HidP_Input,
-                                    button_caps.UsagePage,
-                                    button_caps.LinkCollection,
-                                    usages.data(),
-                                    &usages_length,
-                                    reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
-                                    reinterpret_cast<PCHAR>(data_hid.bRawData),
-                                    data_hid.dwSizeHid) != HIDP_STATUS_SUCCESS) {
-                                continue;
-                            }
-
-                            // update buttons
-                            std::vector<bool> new_states(button_count);
-                            for (ULONG usage_num = 0; usage_num < usages_length; usage_num++) {
-                                USAGE usage = usages[usage_num] - button_caps.Range.UsageMin;
-
-                                // guard against some buggy device sending an event for a usage below `UsageMin`
-                                if (usage < button_count) {
-                                    new_states[usage] = true;
-                                }
-                            }
-                            for (int button_num = 0; button_num < button_count; button_num++) {
-                                if (!new_states[button_num] && button_states[button_num]) {
-                                    device.updated = true;
-                                    button_states[button_num] = new_states[button_num];
-                                    button_down[button_num] = input_time;
-                                } else if (new_states[button_num] && !button_states[button_num]) {
-                                    device.updated = true;
-                                    button_states[button_num] = new_states[button_num];
-                                    button_up[button_num] = input_time;
-                                }
-                            }
-                        }
-
-                        // analogs
-                        for (auto cap_num = 0; cap_num < device.hidInfo->caps.NumberInputValueCaps; cap_num++) {
-                            auto &value_caps = device.hidInfo->value_caps_list[cap_num];
-
-                            // get value
-                            LONG value_raw = 0;
-                            if (HidP_GetUsageValue(
-                                    HidP_Input,
-                                    value_caps.UsagePage,
-                                    value_caps.LinkCollection,
-                                    value_caps.Range.UsageMin,
-                                    reinterpret_cast<ULONG *>(&value_raw),
-                                    reinterpret_cast<PHIDP_PREPARSED_DATA>(device.hidInfo->preparsed_data.get()),
-                                    reinterpret_cast<CHAR *>(data_hid.bRawData),
-                                    data_hid.dwSizeHid) != HIDP_STATUS_SUCCESS)
-                            {
-                                continue;
-                            }
-
-                            // get min and max
-                            LONG value_min = value_caps.LogicalMin;
-                            LONG value_max = value_caps.LogicalMax;
-
-                            // fix sign bits for signed values
-                            if (value_caps.LogicalMin < 0 &&
-                                    value_caps.BitSize > 0 &&
-                                    value_caps.BitSize <= sizeof(value_caps.LogicalMin) * 8) {
-                                auto shift_size = sizeof(value_caps.LogicalMin) * 8 - value_caps.BitSize + 1;
-                                value_raw <<= shift_size;
-                                value_raw >>= shift_size;
-                            }
-
-                            float value;
-                            // 0x1 == generic desktop, 0x39 == hat switch
-                            if (value_caps.UsagePage == 0x1 && value_caps.Range.UsageMin == 0x39) {
-                                if (value_min <= value_raw && value_raw <= value_max) {
-                                    // scale to float; minimum valid value is UP, and increases in clockwise order
-                                    value = (float) (value_raw - value_min) / (float) (value_max - value_min);
-                                } else {
-                                    // hat switches report an out-of-bounds value to indicate a neutral position, so it
-                                    // needs special handling; here, we will use a negative value to indicate neutral
-                                    value = -1.f;
-                                }
-                            } else {
-                                // automatic calibration
-                                if (value_raw < value_min) {
-                                    value_caps.LogicalMin = value_raw;
-                                    value_min = value_raw;
-                                }
-                                if (value_raw > value_max) {
-                                    value_caps.LogicalMax = value_raw;
-                                    value_max = value_raw;
-                                }
-
-                                // scale to float
-                                value = (float) (value_raw - value_min) / (float) (value_max - value_min);
-                            }
-
-                            // store value
-                            auto &cur_state = device.hidInfo->value_states[cap_num];
-                            if (cur_state != value) {
-                                device.updated = true;
-                                cur_state = value;
-                            }
-
-                            // store raw value
-                            auto &cur_raw_state = device.hidInfo->value_states_raw[cap_num];
-                            if (cur_raw_state != value_raw) {
-                                device.updated = true;
-                                cur_raw_state = value_raw;
-                            }
-                        }
-
-                        // touch screen
-                        rawinput::touch::update_input(&device);
+                        parse_hid_report(device, data_hid.bRawData, data_hid.dwSizeHid, input_time);
 
                         break;
                     }

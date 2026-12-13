@@ -299,6 +299,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             if (!IS_MDXF_ACTIVE) {
                 log_debug("mdxf", "initializing mdxf I/O support");
                 IS_MDXF_ACTIVE = true;
+                if (RI_MGR) {
+                    RI_MGR->enable_mdxf_direct_input();
+                }
                 if (acio::MDXF_BUFFER_FILL_MODE == acio::MDXFBufferFillMode::THREAD_MODE) {
                     IS_THREAD_NEEDED = true;
                     mdxf_thread_start();

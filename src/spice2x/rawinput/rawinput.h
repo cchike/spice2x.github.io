@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <thread>
 #include <condition_variable>
 #include <vector>
@@ -49,10 +50,14 @@ namespace rawinput {
     rawinput::MidiNoteAlgorithm get_midi_algorithm();
     void set_midi_algorithm(rawinput::MidiNoteAlgorithm new_algo);
     
+    struct DirectHidInput;
+
     class RawInputManager {
     private:
 
-        HotplugManager *hotplug;
+        HotplugManager *hotplug = nullptr;
+        std::unique_ptr<DirectHidInput> direct_input;
+        bool direct_input_enabled = false;
         std::vector<Device> devices;
         WNDCLASSEX input_hwnd_class {};
         std::thread *input_thread = nullptr;
@@ -67,6 +72,8 @@ namespace rawinput {
         std::vector<DeviceCallback> callback_change;
         std::vector<MidiCallback> callback_midi;
 
+        void start_direct_input(Device &device);
+        void receive_direct_input();
         void input_hwnd_create();
         void input_hwnd_destroy();
         void devices_reload();
@@ -96,6 +103,8 @@ namespace rawinput {
         ~RawInputManager();
 
         void stop();
+        void stop_input();
+        void enable_mdxf_direct_input();
 
         void sextet_register(
                 const std::string &port_name,

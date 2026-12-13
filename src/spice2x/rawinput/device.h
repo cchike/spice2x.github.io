@@ -102,6 +102,7 @@ namespace rawinput {
     };
 
     struct DeviceHIDInfo {
+        bool direct_input_candidate = false;
         HANDLE handle;
         _HIDP_CAPS caps;
         HIDD_ATTRIBUTES attributes;

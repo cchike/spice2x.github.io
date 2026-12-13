@@ -2325,6 +2325,9 @@ int main_implementation(int argc, char *argv[]) {
     log_info("launcher", "calling game entry");
     avs::game::entry_main();
 
+    // Finish pending input before tearing down the game and its MDXF bindings.
+    RI_MGR->stop_input();
+
     // clear presence
     richpresence::shutdown();
 
