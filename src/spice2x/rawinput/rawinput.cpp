@@ -1,6 +1,7 @@
 #include "rawinput.h"
 
 #include <cstdarg>
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -13,6 +14,8 @@
 
 #include "piuio.h"
 #include "touch.h"
+#include "fsr_gate.h"
+#include "fsr_session.h"
 #include "acio/mdxf/mdxf_poll.h"
 
 extern "C" {
@@ -99,6 +102,13 @@ namespace rawinput {
     };
 
     static constexpr UINT WM_ENABLE_MDXF_DIRECT_INPUT = WM_APP + 1;
+
+    struct FsrCaptureDevice {
+        fsr_gate::Gate gate;
+        HANDLE raw_handle = INVALID_HANDLE_VALUE;
+        size_t device_index = 0;
+        uint32_t report_bytes = 0;
+    };
 }
 
 static void update_input_rate(rawinput::Device &device, double input_time) {
@@ -249,11 +259,37 @@ void rawinput::RawInputManager::start_direct_input(Device &device) {
         return;
     }
 
+    if (fsr_session::enabled()) {
+        if (fsr_capture_device) {
+            return;
+        }
+        auto board = std::make_unique<FsrCaptureDevice>();
+        if (!board->gate.bind(device, 0)) {
+            log_misc("rawinput", "FSR capture skipped {}: {}", device.name, board->gate.error);
+            return;
+        }
+        board->device_index = static_cast<size_t>(&device - devices.data());
+        board->report_bytes = device.hidInfo->caps.InputReportByteLength;
+        fsr_capture_device = std::move(board);
+        if (!fsr_session::begin(device.name, fsr_capture_device->report_bytes, fsr_capture_device->gate)) {
+            log_warning("rawinput", "FSR capture could not start for {}", device.name);
+            return;
+        }
+        fsr_capture_device->raw_handle = device.handle;
+        if (!fsr_session::direct()) {
+            log_info("rawinput", "FSR capture selected P1 RawInput {}", device.name);
+            return;
+        }
+    }
+
     auto reader = std::make_unique<DirectHidInput>();
     reader->file = CreateFile(device.name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (reader->file == INVALID_HANDLE_VALUE) {
         log_warning("rawinput", "DirectHID open failed for {} ({}), using RawInput", device.name, GetLastError());
+        if (fsr_capture_device) {
+            fsr_session::failure("DirectHID open failed");
+        }
         return;
     }
 
@@ -263,6 +299,9 @@ void rawinput::RawInputManager::start_direct_input(Device &device) {
     reader->raw_handle = device.handle;
     if (!reader->read.hEvent || !reader->submit()) {
         log_warning("rawinput", "DirectHID setup failed for {}, using RawInput", device.name);
+        if (fsr_capture_device) {
+            fsr_session::failure("DirectHID first read could not be queued");
+        }
         return;
     }
     log_info("rawinput", "DirectHID opened {} ({}-byte input)", device.name, reader->report.size());
@@ -272,24 +311,78 @@ void rawinput::RawInputManager::start_direct_input(Device &device) {
 void rawinput::RawInputManager::receive_direct_input() {
     auto &reader = *direct_input;
     DWORD bytes = 0;
+    const int64_t entered = fsr_capture_device ? fsr_session::now() : 0;
     const bool complete = GetOverlappedResult(reader.file, &reader.read, &bytes, FALSE);
+    const int64_t available = fsr_capture_device ? fsr_session::now() : 0;
     reader.pending = false;
     if (complete && bytes == reader.report.size()) {
         const double input_time = get_performance_seconds();
         auto &device = devices[reader.device_index];
-        {
-            std::lock_guard<std::mutex> lock(*device.mutex);
-            update_input_rate(device, input_time);
-            parse_hid_report(device, reader.report.data(), bytes, input_time);
-        }
         reader.active = true;
-        mdxf_poll(true);
+        if (fsr_capture_device) {
+            receive_captured_report(device, reader.report.data(), bytes, input_time, entered, available, 0, 1);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(*device.mutex);
+                update_input_rate(device, input_time);
+                parse_hid_report(device, reader.report.data(), bytes, input_time);
+            }
+            mdxf_poll(true);
+        }
         if (reader.submit()) {
             return;
         }
     }
     log_warning("rawinput", "DirectHID read failed for {}, using RawInput", devices[reader.device_index].name);
+    if (fsr_capture_device) {
+        fsr_session::failure("DirectHID read failed or returned an incomplete report");
+    }
     direct_input.reset();
+}
+
+void rawinput::RawInputManager::receive_captured_report(Device &device, BYTE *report, DWORD bytes,
+        double input_time, int64_t entered, int64_t available, uint32_t batch_index, uint32_t batch_count) {
+    auto &gate = fsr_capture_device->gate;
+    uint8_t reason;
+    double gate_time;
+    {
+        std::lock_guard<std::mutex> lock(*device.mutex);
+        update_input_rate(device, input_time);
+        parse_hid_report(device, report, bytes, input_time);
+        gate_time = get_performance_seconds();
+        reason = gate.after_decode(device, gate_time);
+        if (reason == 1) {
+            fsr_session::initial_edges(device, gate);
+        }
+    }
+    fsr_session::report(entered, available, report, bytes, batch_index, batch_count, reason, gate.mask,
+            input_time, gate_time);
+    if (!fsr_session::selective() || reason != 0) {
+        mdxf_poll(true);
+    }
+    fsr_session::after_report();
+}
+
+void rawinput::RawInputManager::receive_captured_raw(RAWINPUT *input, UINT packet_size,
+        int64_t entered, int64_t available) {
+    constexpr size_t payload_offset = offsetof(RAWINPUT, data) + offsetof(RAWHID, bRawData);
+    if (input->header.dwType != RIM_TYPEHID || input->header.dwSize > packet_size ||
+            input->header.dwSize < payload_offset) {
+        fsr_session::failure("Invalid RawInput HID packet header");
+        return;
+    }
+    auto &hid = input->data.hid;
+    if (hid.dwSizeHid != fsr_capture_device->report_bytes || !hid.dwSizeHid || !hid.dwCount ||
+            hid.dwCount > (input->header.dwSize - payload_offset) / hid.dwSizeHid) {
+        fsr_session::failure("Invalid RawInput HID report count or length");
+        return;
+    }
+    auto &device = devices[fsr_capture_device->device_index];
+    const double input_time = get_performance_seconds();
+    for (DWORD i = 0; i < hid.dwCount; ++i) {
+        receive_captured_report(device, hid.bRawData + size_t(i) * hid.dwSizeHid, hid.dwSizeHid,
+                input_time, entered, available, i, hid.dwCount);
+    }
 }
 
 rawinput::RawInputManager::RawInputManager() {
@@ -374,6 +467,9 @@ void rawinput::RawInputManager::input_hwnd_create() {
                 const DWORD ready = MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (ready == WAIT_FAILED) {
                     log_warning("rawinput", "DirectHID wait failed ({}), using RawInput", GetLastError());
+                    if (fsr_capture_device) {
+                        fsr_session::failure("DirectHID wait failed");
+                    }
                     direct_input.reset();
                     continue;
                 }
@@ -394,6 +490,10 @@ void rawinput::RawInputManager::input_hwnd_create() {
             DispatchMessage(&msg);
         }
 
+        if (fsr_session::enabled()) {
+            fsr_session::finish();
+        }
+        fsr_capture_device.reset();
         direct_input.reset();
         if (IsWindow(this->input_hwnd)) {
             DestroyWindow(this->input_hwnd);
@@ -1674,6 +1774,10 @@ void rawinput::RawInputManager::devices_destruct(Device *device, bool log) {
     if (direct_input && direct_input->raw_handle == device->handle) {
         direct_input.reset();
     }
+    if (fsr_capture_device && fsr_capture_device->raw_handle == device->handle) {
+        fsr_session::failure("Selected P1 board was disconnected or replaced during capture");
+        fsr_capture_device->raw_handle = INVALID_HANDLE_VALUE;
+    }
 
     // mark as destroyed
     auto device_type = device->type;
@@ -1751,12 +1855,17 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
             for (auto &device : ref->devices) {
                 ref->start_direct_input(device);
             }
+            if (fsr_session::enabled() && !ref->fsr_capture_device) {
+                log_warning("rawinput", "FSR capture could not select a 1209:B196 joystick with four P1 panel bindings");
+            }
             return 0;
         }
         case WM_INPUT: {
 
             // get reference
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+            const bool capture_raw = ref->fsr_capture_device && !fsr_session::direct();
+            const int64_t entered = capture_raw ? fsr_session::now() : 0;
 
             // get raw input data
             UINT data_size = 0;
@@ -1785,6 +1894,12 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
             HANDLE device_handle = data->header.hDevice;
             if (ref->direct_input && ref->direct_input->active && ref->direct_input->raw_handle == device_handle) {
                 return DefWindowProc(hWnd, msg, wparam, lParam);
+            }
+            if (capture_raw && ref->fsr_capture_device->raw_handle == device_handle) {
+                const int64_t available = fsr_session::now();
+                ref->receive_captured_raw(data.get(), data_size, entered, available);
+                DefWindowProc(hWnd, msg, wparam, lParam);
+                return 0;
             }
             for (auto &device : ref->devices_get()) {
 

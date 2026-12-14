@@ -95,6 +95,7 @@
 #include "overlay/windows/patch_manager.h"
 #include "overlay/windows/iidx_seg.h"
 #include "rawinput/rawinput.h"
+#include "rawinput/fsr_session.h"
 #include "rawinput/touch.h"
 #include "reader/reader.h"
 #include "stubs/stubs.h"
@@ -649,6 +650,15 @@ int main_implementation(int argc, char *argv[]) {
     }
     if (options[launcher::Options::DDRSkipCodecRegisteration].value_bool()) {
         games::ddr::NO_CODEC_REGISTRATION = true;
+    }
+    if (options[launcher::Options::FsrTestMode].is_active() ||
+        options[launcher::Options::FsrTracePath].is_active()) {
+        if (!options[launcher::Options::FsrTestMode].is_active() ||
+            !options[launcher::Options::FsrTracePath].is_active() ||
+            !fsr_session::configure(options[launcher::Options::FsrTestMode].value_text(),
+                                    options[launcher::Options::FsrTracePath].value_text())) {
+            log_fatal("fsr-session", "Invalid -fsrtest mode or missing -fsrout path");
+        }
     }
     if (options[launcher::Options::DDRMDXFEmulation].value_bool()) {
         if (!attach_io) {

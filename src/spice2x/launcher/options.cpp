@@ -2324,6 +2324,20 @@ static const std::vector<OptionDefinition> OPTION_DEFINITIONS = {
         .category = "Game Options (Advanced)",
     },
     {
+        .title = "FSR capture mode",
+        .name = "fsrtest",
+        .desc = "Same-thread panel input capture mode",
+        .type = OptionType::Text,
+        .hidden = true,
+    },
+    {
+        .title = "FSR capture file",
+        .name = "fsrout",
+        .desc = "Destination for the cabinet capture",
+        .type = OptionType::Text,
+        .hidden = true,
+    },
+    {
         // InputRequiresFocus
         .title = "Input Requires Focus",
         .name = "inputfocus",

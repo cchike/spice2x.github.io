@@ -243,6 +243,8 @@ namespace launcher {
             MidiNoteSustain,
             DDRP4IOBufferMode,
             DDRMDXFEmulation,
+            FsrTestMode,
+            FsrTracePath,
             InputRequiresFocus,
             NostalgiaPoke,
             ForceBackBufferCount,

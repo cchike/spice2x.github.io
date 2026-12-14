@@ -51,12 +51,14 @@ namespace rawinput {
     void set_midi_algorithm(rawinput::MidiNoteAlgorithm new_algo);
     
     struct DirectHidInput;
+    struct FsrCaptureDevice;
 
     class RawInputManager {
     private:
 
         HotplugManager *hotplug = nullptr;
         std::unique_ptr<DirectHidInput> direct_input;
+        std::unique_ptr<FsrCaptureDevice> fsr_capture_device;
         bool direct_input_enabled = false;
         std::vector<Device> devices;
         WNDCLASSEX input_hwnd_class {};
@@ -74,6 +76,9 @@ namespace rawinput {
 
         void start_direct_input(Device &device);
         void receive_direct_input();
+        void receive_captured_report(Device &device, BYTE *report, DWORD bytes, double input_time,
+                int64_t entered, int64_t available, uint32_t batch_index, uint32_t batch_count);
+        void receive_captured_raw(RAWINPUT *input, UINT packet_size, int64_t entered, int64_t available);
         void input_hwnd_create();
         void input_hwnd_destroy();
         void devices_reload();

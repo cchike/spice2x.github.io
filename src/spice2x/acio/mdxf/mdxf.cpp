@@ -1,4 +1,5 @@
 #include "mdxf.h"
+#include "rawinput/fsr_session.h"
 #include "mdxf_poll.h"
 
 #include "avs/game.h"
@@ -456,6 +457,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             
             // Write game time
             *(uint64_t*)&buffer_entry[0x18] = time;
+            if (isEdge && has_state_changed && fsr_session::enabled()) {
+                fsr_session::changed_row(node, source, *prev_state, state, time);
+            }
         }
         
         *prev_state = current_state;
@@ -474,6 +478,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer(int node) {
 void mdxf_poll(bool isExternal) {
     if (IS_MDXF_ACTIVE) {
         const MDXFPollSource source = isExternal ? EXTERNAL_POLL : INTERNAL_POLL;
+        if (fsr_session::enabled()) {
+            fsr_session::poll_source(isExternal);
+        }
         const uint64_t call_time_ms = arkGetTickTime64();
         ac_io_mdxf_update_control_status_buffer_impl(17, source, call_time_ms);
         ac_io_mdxf_update_control_status_buffer_impl(18, source, call_time_ms);
