@@ -4,6 +4,7 @@
 #include "acio/mdxf/mdxf.h"
 #include "util/logging.h"
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <shellapi.h>
@@ -90,26 +91,38 @@ bool cpu_sample(int64_t at) {
 }
 }
 
-bool configure(const std::string &mode, const std::string &path) {
+static bool select_mode(const std::string &mode, const std::wstring &path) {
     if (path.empty()) return false;
-    // Retain the launcher's original Unicode filename on Windows 7.
-    int argc = 0;
-    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        for (int i = 1; i + 1 < argc; ++i) {
-            if (!_wcsicmp(argv[i], L"-fsrout")) output_path = argv[i + 1];
-        }
-        LocalFree(argv);
-    }
-    if (output_path.empty()) return false;
     for (uint32_t i = 1; i <= 4; ++i) {
         if (mode == modes[i]) {
             mode_id = i;
+            output_path = path;
             log_info("fsr-session", "Same-thread cabinet capture: {}", mode);
             return true;
         }
     }
     return false;
+}
+
+bool configure_from_environment() {
+    const char *mode = std::getenv("SPICE_FSRT_MODE");
+    const wchar_t *path = _wgetenv(L"SPICE_FSRT_OUTPUT");
+    if (!mode && !path) return true; // Ordinary double-click startup.
+    return mode && path && select_mode(mode, path);
+}
+
+bool configure(const std::string &mode, const std::string &path) {
+    if (path.empty()) return false;
+    // Manual command-line captures retain the original Unicode path.
+    int argc = 0;
+    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    std::wstring filename;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (!_wcsicmp(argv[i], L"-fsrout")) filename = argv[i + 1];
+    }
+    LocalFree(argv);
+    return select_mode(mode, filename);
 }
 
 bool enabled() { return mode_id != 0; }

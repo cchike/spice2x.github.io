@@ -7,6 +7,7 @@ namespace fsr_gate { struct Gate; }
 namespace rawinput { struct Device; }
 
 namespace fsr_session {
+    bool configure_from_environment();
     bool configure(const std::string &mode, const std::string &path);
     bool enabled();
     bool direct();

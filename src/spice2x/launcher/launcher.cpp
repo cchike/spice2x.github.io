@@ -659,6 +659,8 @@ int main_implementation(int argc, char *argv[]) {
                                     options[launcher::Options::FsrTracePath].value_text())) {
             log_fatal("fsr-session", "Invalid -fsrtest mode or missing -fsrout path");
         }
+    } else if (!fsr_session::configure_from_environment()) {
+        log_fatal("fsr-session", "Invalid capture mode or output path from FSR launcher");
     }
     if (options[launcher::Options::DDRMDXFEmulation].value_bool()) {
         if (!attach_io) {
