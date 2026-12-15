@@ -13,6 +13,7 @@
 #include <setupapi.h>
 
 #include "util/logging.h"
+#include "fsr_dual.h"
 #include "util/time.h"
 #include "util/utils.h"
 
@@ -288,33 +289,50 @@ namespace rawinput {
         }
 
         void fallback(Board &board) {
+            if (fsr_dual::storage) fsr_dual::errors |= fsr_dual::unplug;
             board.active = false;
             log_warning("rawinput", "DirectHID read failed for {}, using RawInput", board.device->name);
             PostMessage(window, WM_DIRECT_INPUT_CHANGED, 0, 0);
         }
 
         bool receive(Board &board) {
+            const auto wake = fsr_dual::now();
             DWORD bytes = 0;
             const bool complete = GetOverlappedResult(board.file, &board.read, &bytes, FALSE);
+            const auto complete_time = fsr_dual::now();
             board.pending = false;
             if (!complete || bytes != board.report.size()) return false;
 
             const double input_time = get_performance_seconds();
             auto &device = *board.device;
-            bool poll;
+            fsr_dual::begin_report(unsigned(&board - boards), wake, complete_time);
+            auto *record = fsr_dual::current;
+            uint8_t reason;
             {
+                const auto wait = fsr_dual::now();
                 std::lock_guard<std::mutex> lock(*device.mutex);
+                if (record) record->device_wait = fsr_dual::elapsed(wait);
                 update_input_rate(device, input_time);
                 parse_hid_report(device, board.report.data(), bytes, input_time);
-                poll = board.gate.after_decode(device, input_time);
+                reason = board.gate.after_decode(device, input_time);
                 if (!board.active) {
                     board.active = true;
                     PostMessage(window, WM_DIRECT_INPUT_CHANGED, 0, 0);
                 }
             }
             // Rearm as soon as the decoder releases the report buffer.
+            fsr_dual::decoded(reason, board.gate.mask, board.report.data(), bytes);
             const bool queued = board.submit();
-            if (poll) mdxf_poll(true);
+            if (record) record->queued = fsr_dual::now();
+            if (reason || fsr_dual::all()) {
+                if (record) {
+                    record->called = 1;
+                    record->poll = fsr_dual::now();
+                }
+                mdxf_poll(true);
+            }
+            if (record) record->end = fsr_dual::now();
+            fsr_dual::current = nullptr;
             return queued;
         }
 
@@ -377,6 +395,7 @@ void rawinput::RawInputManager::start_direct_input() {
         }
     }
     if (!opened) return;
+    fsr_dual::opened(*reader);
     try {
         reader->worker = std::thread(&DirectHidInput::run, reader.get());
         direct_input = std::move(reader);
@@ -396,6 +415,7 @@ void rawinput::RawInputManager::update_joystick_registration() {
             break;
         }
     }
+    if (!needed && fsr_dual::keep_raw()) needed = true;
     if (needed == joystick_registered) return;
     RAWINPUTDEVICE joystick {1, 4, needed ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
             needed ? input_hwnd : nullptr};
@@ -481,6 +501,7 @@ void rawinput::RawInputManager::input_hwnd_create() {
                 this
         );
 
+        fsr_dual::configure();
         MSG msg;
         while (GetMessage(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
@@ -488,6 +509,7 @@ void rawinput::RawInputManager::input_hwnd_create() {
         }
 
         direct_input.reset();
+        fsr_dual::finish();
         devices_unregister();
         if (IsWindow(this->input_hwnd)) {
             DestroyWindow(this->input_hwnd);
@@ -1818,6 +1840,12 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
 
             break;
         }
+        case WM_CLOSE: {
+            // Verify RawInput while this HWND is still a valid registration target.
+            auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+            if (ref) fsr_dual::end_window(ref->direct_input.get());
+            break;
+        }
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -1832,6 +1860,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
         case WM_DIRECT_INPUT_CHANGED: {
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
             ref->update_joystick_registration();
+            fsr_dual::settled(ref->direct_input.get());
             return 0;
         }
         case WM_INPUT: {
@@ -1878,6 +1907,8 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                 device.mutex->lock();
                 // The first completed direct read changes ownership under this same lock.
                 if (ref->direct_input && ref->direct_input->owns(device)) {
+                    const unsigned side = ref->direct_input->boards[0].device == &device ? 0 : 1;
+                    fsr_dual::duplicate(side, data->data.hid.dwCount);
                     device.mutex->unlock();
                     return DefWindowProc(hWnd, msg, wparam, lParam);
                 }
