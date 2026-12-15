@@ -58,6 +58,7 @@ namespace rawinput {
         HotplugManager *hotplug = nullptr;
         std::unique_ptr<DirectHidInput> direct_input;
         bool direct_input_enabled = false;
+        bool joystick_registered = false;
         std::vector<Device> devices;
         WNDCLASSEX input_hwnd_class {};
         std::thread *input_thread = nullptr;
@@ -72,8 +73,8 @@ namespace rawinput {
         std::vector<DeviceCallback> callback_change;
         std::vector<MidiCallback> callback_midi;
 
-        void start_direct_input(Device &device);
-        void receive_direct_input();
+        void start_direct_input();
+        void update_joystick_registration();
         void input_hwnd_create();
         void input_hwnd_destroy();
         void devices_reload();

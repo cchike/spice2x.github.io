@@ -7,6 +7,7 @@
 #include "rawinput/rawinput.h"
 #include "util/logging.h"
 #include "util/utils.h"
+#include <atomic>
 #include <mutex>
 
 #define MDFX_DEBUG_VERBOSE 0
@@ -34,7 +35,8 @@ static uint64_t PREV_TIME_P2 = 0;
 static std::mutex MUTEX_P1;
 static std::mutex MUTEX_P2;
 
-static bool IS_MDXF_ACTIVE = false;
+static std::atomic<bool> IS_MDXF_ACTIVE{false};
+static std::mutex EXTERNAL_POLL_MUTEX;
 
 static const uint8_t BACKFILL_INTERVAL_MS = 4;
 static const uint8_t BACKFILL_PADDING_MS = 2;
@@ -296,9 +298,8 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
     if (avs::game::is_model("MDX")) {
         // Marks this module as actively being used, allowing this function to be called from other sources
         if (source == ARKMDXP4_POLL) {
-            if (!IS_MDXF_ACTIVE) {
+            if (!IS_MDXF_ACTIVE.load() && !IS_MDXF_ACTIVE.exchange(true)) {
                 log_debug("mdxf", "initializing mdxf I/O support");
-                IS_MDXF_ACTIVE = true;
                 if (RI_MGR) {
                     RI_MGR->enable_mdxf_direct_input();
                 }
@@ -393,12 +394,12 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
                 left_right |= 0x0F;
             }
             current_state = (uint16_t(up_down) << 8) | left_right;
-        } else {
-            current_state = *prev_state;
         }
-        
+
         std::lock_guard<std::mutex> lock(*mutex);
-        
+        // A filler must copy the latest committed state, even if it had to wait.
+        if (source != EXTERNAL_POLL) current_state = *prev_state;
+
         const bool has_state_changed = *prev_state != current_state;
         const bool has_time_changed = *prev_time < current_time;
         
@@ -474,6 +475,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer(int node) {
 void mdxf_poll(bool isExternal) {
     if (IS_MDXF_ACTIVE) {
         const MDXFPollSource source = isExternal ? EXTERNAL_POLL : INTERNAL_POLL;
+        // Serialize binding evaluation through publication across both input threads.
+        std::unique_lock<std::mutex> guard(EXTERNAL_POLL_MUTEX, std::defer_lock);
+        if (isExternal) guard.lock();
         const uint64_t call_time_ms = arkGetTickTime64();
         ac_io_mdxf_update_control_status_buffer_impl(17, source, call_time_ms);
         ac_io_mdxf_update_control_status_buffer_impl(18, source, call_time_ms);

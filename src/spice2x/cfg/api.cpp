@@ -132,8 +132,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
 
         // get state if device was marked as updated
         GameAPI::Buttons::State state = current_button->getLastState();
-        double *last_up = nullptr;
-        double *last_down = nullptr;
+        std::optional<double> last_up;
+        std::optional<double> last_down;
         if (device) {
 
             // lock device
@@ -148,8 +148,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     if (vKey < sizeof(device->mouseInfo->key_states)) {
                         auto mouse = device->mouseInfo;
                         state = mouse->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                        last_up = &mouse->key_up[vKey];
-                        last_down = &mouse->key_down[vKey];
+                        last_up = mouse->key_up[vKey];
+                        last_down = mouse->key_down[vKey];
                     }
                     break;
                 }
@@ -157,8 +157,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     if (vKey < sizeof(device->keyboardInfo->key_states)) {
                         auto kb = device->keyboardInfo;
                         state = kb->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                        last_up = &kb->key_up[vKey];
-                        last_down = &kb->key_down[vKey];
+                        last_up = kb->key_up[vKey];
+                        last_down = kb->key_down[vKey];
                     }
                     break;
                 }
@@ -174,8 +174,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                                 auto size = button_states_it->size();
                                 if (vKey < size) {
                                     state = (*button_states_it)[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
-                                    last_up = &(*button_up_it)[vKey];
-                                    last_down = &(*button_down_it)[vKey];
+                                    last_up = (*button_up_it)[vKey];
+                                    last_down = (*button_down_it)[vKey];
                                     break;
                                 } else {
                                     vKey -= size;
