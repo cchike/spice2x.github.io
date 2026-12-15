@@ -17,36 +17,38 @@ struct Lane {
 };
 
 struct Gate {
-    std::array<Lane, 4> lanes{};
+    std::array<Lane, 8> lanes{};
     uint8_t mask = 0;
 
-    // One physical joystick per player. Resolve group offsets only on selection.
-    bool bind(const rawinput::Device &device, unsigned player) {
+    // Return the player bits served by this handle. A partial side must stay
+    // on RawInput because DirectHID takes ownership of the entire device.
+    unsigned bind(const rawinput::Device &device) {
         *this = Gate{};
+        unsigned players = 0;
         const unsigned starts[]{games::ddr::Buttons::P1_PANEL_UP, games::ddr::Buttons::P2_PANEL_UP};
         auto &buttons = games::ddr::get_buttons();
         for (unsigned side = 0; side < 2; ++side) {
-            for (unsigned lane = 0; lane < lanes.size(); ++lane) {
+            const unsigned before = lane_count;
+            for (unsigned lane = 0; lane < 4; ++lane) {
                 auto &primary = buttons.at(starts[side] + lane);
                 Button *mapped = nullptr;
                 auto inspect = [&](Button &button) {
                     if (button.getVKey() == INVALID_VKEY || device.name != button.getDeviceIdentifier()) {
                         return true;
                     }
-                    if (side != player || mapped || button.getAnalogType() != BAT_NONE) {
+                    if (mapped || button.getAnalogType() != BAT_NONE) {
                         return false;
                     }
                     mapped = &button;
                     return true;
                 };
-                if (!inspect(primary)) return false;
+                if (!inspect(primary)) return 0;
                 for (auto &alt : primary.getAlternatives()) {
-                    if (!inspect(alt)) return false;
+                    if (!inspect(alt)) return 0;
                 }
-                if (side != player) continue;
-                if (!mapped) return false;
+                if (!mapped) continue;
 
-                auto &out = lanes[lane];
+                auto &out = lanes[lane_count++];
                 out.down_seconds = mapped->getDebounceDown();
                 out.up_seconds = mapped->getDebounceUp();
                 has_debounce |= out.down_seconds > 0 || out.up_seconds > 0;
@@ -55,11 +57,14 @@ struct Gate {
                 while (out.group < groups.size() && index >= groups[out.group].size()) {
                     index -= static_cast<unsigned>(groups[out.group++].size());
                 }
-                if (out.group == groups.size()) return false;
+                if (out.group == groups.size()) return 0;
                 out.index = index;
             }
+            if (lane_count == before) continue;
+            if (lane_count - before != 4) return 0;
+            players |= 1u << side;
         }
-        return true;
+        return players;
     }
 
     // Immediately after the real decoder, with the device mutex held. Only the
@@ -67,7 +72,7 @@ struct Gate {
     uint8_t after_decode(const rawinput::Device &device, double now_seconds) {
         const auto &hid = *device.hidInfo;
         uint8_t next_mask = 0;
-        for (unsigned i = 0; i < lanes.size(); ++i) {
+        for (unsigned i = 0; i < lane_count; ++i) {
             const auto &lane = lanes[i];
             if (hid.button_states[lane.group][lane.index]) next_mask |= 1u << i;
         }
@@ -76,7 +81,7 @@ struct Gate {
         first = false;
         if (has_debounce && (reason || pending)) {
             uint8_t still_pending = 0;
-            for (unsigned i = 0; i < lanes.size(); ++i) {
+            for (unsigned i = 0; i < lane_count; ++i) {
                 const auto &lane = lanes[i];
                 const bool pressed = (mask & (1u << i)) != 0;
                 const double interval = pressed ? lane.down_seconds : lane.up_seconds;
@@ -94,6 +99,7 @@ struct Gate {
     }
 
 private:
+    unsigned lane_count = 0;
     bool first = true;
     bool has_debounce = false;
     uint8_t pending = 0;

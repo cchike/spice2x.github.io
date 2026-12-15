@@ -361,22 +361,24 @@ void rawinput::RawInputManager::start_direct_input() {
         log_warning("rawinput", "DirectHID stop event creation failed, using RawInput");
         return;
     }
-    bool opened = false;
+    unsigned claimed = 0;
     for (auto &device : devices) {
         if (device.type != HID || !device.hidInfo->direct_input_candidate) continue;
-        for (unsigned side = 0; side < 2; ++side) {
-            auto &board = reader->boards[side];
-            if (board.device || !board.gate.bind(device, side)) continue;
-            if (board.open(device)) {
-                log_info("rawinput", "DirectHID opened P{} {} ({}-byte input)", side + 1, device.name, board.report.size());
-                opened = true;
-            } else {
-                log_warning("rawinput", "DirectHID open failed for {} ({}), using RawInput", device.name, GetLastError());
-            }
-            break;
+        fsr_gate::Gate gate;
+        const unsigned players = gate.bind(device);
+        if (!players || (players & claimed)) continue;
+        auto &board = reader->boards[players == 2 ? 1 : 0];
+        if (board.open(device)) {
+            board.gate = gate;
+            claimed |= players;
+            log_info("rawinput", "DirectHID opened {} {} ({}-byte input)",
+                    players == 3 ? "P1+P2" : players == 1 ? "P1" : "P2", device.name, board.report.size());
+            if (claimed == 3) break;
+        } else {
+            log_warning("rawinput", "DirectHID open failed for {} ({}), using RawInput", device.name, GetLastError());
         }
     }
-    if (!opened) return;
+    if (!claimed) return;
     try {
         reader->worker = std::thread(&DirectHidInput::run, reader.get());
         direct_input = std::move(reader);
