@@ -387,26 +387,31 @@ void rawinput::RawInputManager::start_direct_input() {
     }
 }
 
-void rawinput::RawInputManager::update_joystick_registration() {
-    // Windows registers this entire usage, including non-FSR joysticks.
-    bool needed = !direct_input;
-    for (auto &device : devices) {
-        if (device.type != HID) continue;
-        const auto &caps = device.hidInfo->caps;
-        if (caps.UsagePage == 1 && caps.Usage == 4 && (!direct_input || !direct_input->owns(device))) {
-            needed = true;
-            break;
+void rawinput::RawInputManager::update_controller_registration() {
+    // Windows registers a whole usage. Remove it only if DirectHID owns
+    // at least one matching controller and no other device needs it.
+    auto update = [&](USHORT usage, bool &registered, const char *name) {
+        bool covered = false;
+        for (auto &device : devices) {
+            if (device.type != HID) continue;
+            const auto &caps = device.hidInfo->caps;
+            if (caps.UsagePage != 1 || caps.Usage != usage) continue;
+            covered = direct_input && direct_input->owns(device);
+            if (!covered) break;
         }
-    }
-    if (needed == joystick_registered) return;
-    RAWINPUTDEVICE joystick {1, 4, needed ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
-            needed ? input_hwnd : nullptr};
-    if (RegisterRawInputDevices(&joystick, 1, sizeof(joystick))) {
-        joystick_registered = needed;
-        log_info("rawinput", "Joystick RawInput {}", needed ? "registered" : "removed");
-    } else {
-        log_warning("rawinput", "Joystick RawInput registration change failed ({})", GetLastError());
-    }
+        const bool needed = !covered;
+        if (needed == registered) return;
+        RAWINPUTDEVICE input {1, usage, needed ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
+                needed ? input_hwnd : nullptr};
+        if (RegisterRawInputDevices(&input, 1, sizeof(input))) {
+            registered = needed;
+            log_info("rawinput", "{} RawInput {}", name, needed ? "registered" : "removed");
+        } else {
+            log_warning("rawinput", "{} RawInput registration change failed ({})", name, GetLastError());
+        }
+    };
+    update(4, joystick_registered, "Joystick");
+    update(5, gamepad_registered, "Gamepad");
 }
 
 
@@ -1087,8 +1092,9 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             // generate HID info
             new_device.hidInfo = new DeviceHIDInfo();
             new_device.hidInfo->handle = hid_handle;
-            new_device.hidInfo->direct_input_candidate = hid_vid == 0x1209 && hid_pid == 0xB196
-                    && caps.UsagePage == 1 && caps.Usage == 4 && caps.InputReportByteLength != 0;
+            new_device.hidInfo->direct_input_candidate = caps.UsagePage == 1 && caps.InputReportByteLength != 0
+                    && ((hid_vid == 0x1209 && hid_pid == 0xB196 && caps.Usage == 4)    // DDR-EXP joystick
+                     || (hid_vid == 0x04D8 && hid_pid == 0xEA4B && caps.Usage == 5));  // STAC gamepad
             new_device.hidInfo->caps = caps;
             new_device.hidInfo->attributes = hid_attributes;
             new_device.hidInfo->driver = hid_driver;
@@ -1649,17 +1655,7 @@ void rawinput::RawInputManager::devices_register() {
         log_warning("rawinput", "failed to register mouse events: {}", GetLastError());
     }
 
-    update_joystick_registration();
-
-    // register gamepad
-    RAWINPUTDEVICE gamepad_device{};
-    gamepad_device.dwFlags = RIDEV_INPUTSINK;
-    gamepad_device.usUsagePage = 1;
-    gamepad_device.usUsage = 0x05;
-    gamepad_device.hwndTarget = this->input_hwnd;
-    if (!RegisterRawInputDevices(&gamepad_device, 1, sizeof(gamepad_device))) {
-        log_warning("rawinput", "failed to register gamepad events: {}", GetLastError());
-    }
+    update_controller_registration();
 
     // register digitizer
     RAWINPUTDEVICE digitizer_device{};
@@ -1702,17 +1698,10 @@ void rawinput::RawInputManager::devices_unregister() {
     mouse_device.hwndTarget = this->input_hwnd;
     RegisterRawInputDevices(&mouse_device, 1, sizeof(mouse_device));
 
-    RAWINPUTDEVICE joystick {1, 4, RIDEV_REMOVE, nullptr};
-    RegisterRawInputDevices(&joystick, 1, sizeof(joystick));
+    RAWINPUTDEVICE controllers[] = {{1, 4, RIDEV_REMOVE, nullptr}, {1, 5, RIDEV_REMOVE, nullptr}};
+    RegisterRawInputDevices(controllers, 2, sizeof(RAWINPUTDEVICE));
     joystick_registered = false;
-
-    // unregister gamepad
-    RAWINPUTDEVICE gamepad_device {};
-    gamepad_device.dwFlags = RIDEV_INPUTSINK | RIDEV_REMOVE;
-    gamepad_device.usUsagePage = 1;
-    gamepad_device.usUsage = 0x06;
-    gamepad_device.hwndTarget = this->input_hwnd;
-    RegisterRawInputDevices(&gamepad_device, 1, sizeof(gamepad_device));
+    gamepad_registered = false;
 
     // unregister digitizer
     RAWINPUTDEVICE digitizer_device {};
@@ -1833,7 +1822,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
         }
         case WM_DIRECT_INPUT_CHANGED: {
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
-            ref->update_joystick_registration();
+            ref->update_controller_registration();
             return 0;
         }
         case WM_INPUT: {
@@ -2100,7 +2089,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                         wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE);
                 if (rescan) {
                     ref->direct_input.reset();
-                    ref->update_joystick_registration();
+                    ref->update_controller_registration();
                 }
                 const auto result = ref->hotplug->WndProc(hWnd, msg, wparam, lParam);
                 if (rescan) ref->start_direct_input();

@@ -59,6 +59,7 @@ namespace rawinput {
         std::unique_ptr<DirectHidInput> direct_input;
         bool direct_input_enabled = false;
         bool joystick_registered = false;
+        bool gamepad_registered = false;
         std::vector<Device> devices;
         WNDCLASSEX input_hwnd_class {};
         std::thread *input_thread = nullptr;
@@ -74,7 +75,7 @@ namespace rawinput {
         std::vector<MidiCallback> callback_midi;
 
         void start_direct_input();
-        void update_joystick_registration();
+        void update_controller_registration();
         void input_hwnd_create();
         void input_hwnd_destroy();
         void devices_reload();
