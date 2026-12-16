@@ -130,8 +130,10 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
             }
         }
 
-        // get state if device was marked as updated
+        // Fall back to the binding's last state
         GameAPI::Buttons::State state = current_button->getLastState();
+
+        // Keep edge times by value across the device unlock
         std::optional<double> last_up;
         std::optional<double> last_down;
         if (device) {
@@ -148,6 +150,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     if (vKey < sizeof(device->mouseInfo->key_states)) {
                         auto mouse = device->mouseInfo;
                         state = mouse->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+
+                        // Copy both mouse timestamps with the button state
                         last_up = mouse->key_up[vKey];
                         last_down = mouse->key_down[vKey];
                     }
@@ -157,6 +161,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     if (vKey < sizeof(device->keyboardInfo->key_states)) {
                         auto kb = device->keyboardInfo;
                         state = kb->key_states[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+
+                        // Copy both key timestamps with the key state
                         last_up = kb->key_up[vKey];
                         last_down = kb->key_down[vKey];
                     }
@@ -167,6 +173,7 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     auto bat = current_button->getAnalogType();
                     switch (bat) {
                         case BAT_NONE: {
+                            // Locate the HID button across groups
                             auto button_states_it = hid->button_states.begin();
                             auto button_up_it = hid->button_up.begin();
                             auto button_down_it = hid->button_down.begin();
@@ -174,6 +181,8 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                                 auto size = button_states_it->size();
                                 if (vKey < size) {
                                     state = (*button_states_it)[vKey] ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+
+                                    // Snapshot the matching HID press and release times
                                     last_up = (*button_up_it)[vKey];
                                     last_down = (*button_down_it)[vKey];
                                     break;
@@ -389,13 +398,14 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
                     break;
             }
 
-            // unlock device
+            // Release the device before evaluating debounce
             device->mutex->unlock();
         }
 
-        // debounce
+        // Apply debounce using the copied timestamps
         if (state == BUTTON_NOT_PRESSED) {
             if (last_up) {
+                // Keep a release ON during Debounce Up
                 auto debounce_up = current_button->getDebounceUp();
                 if (debounce_up > 0.0 && get_performance_seconds() - *last_up < debounce_up) {
                     state = BUTTON_PRESSED;
@@ -403,6 +413,7 @@ GameAPI::Buttons::State GameAPI::Buttons::getState(rawinput::RawInputManager *ma
             }
         } else {
             if (last_down) {
+                // Keep a press OFF during Debounce Down
                 auto debounce_down = current_button->getDebounceDown();
                 if (debounce_down > 0.0 && get_performance_seconds() - *last_down < debounce_down) {
                     state = BUTTON_NOT_PRESSED;

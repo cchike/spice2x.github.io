@@ -56,8 +56,12 @@ namespace rawinput {
     private:
 
         HotplugManager *hotplug = nullptr;
+
+        // Keep the reader alive until rescan or shutdown
         std::unique_ptr<DirectHidInput> direct_input;
         bool direct_input_enabled = false;
+
+        // Track the last successful joystick registration change
         bool joystick_registered = false;
         std::vector<Device> devices;
         WNDCLASSEX input_hwnd_class {};
@@ -73,6 +77,7 @@ namespace rawinput {
         std::vector<DeviceCallback> callback_change;
         std::vector<MidiCallback> callback_midi;
 
+        // Bind the boards and update joystick registration
         void start_direct_input();
         void update_joystick_registration();
         void input_hwnd_create();
@@ -105,6 +110,8 @@ namespace rawinput {
 
         void stop();
         void stop_input();
+
+        // Request reader setup from the P4 thread
         void enable_mdxf_direct_input();
 
         void sextet_register(

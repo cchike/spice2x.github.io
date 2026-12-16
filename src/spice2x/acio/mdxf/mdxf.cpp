@@ -35,7 +35,10 @@ static uint64_t PREV_TIME_P2 = 0;
 static std::mutex MUTEX_P1;
 static std::mutex MUTEX_P2;
 
+// Allow only one P4 caller to activate MDXF
 static std::atomic<bool> IS_MDXF_ACTIVE{false};
+
+// Serialize external polls from the reader and window
 static std::mutex EXTERNAL_POLL_MUTEX;
 
 static const uint8_t BACKFILL_INTERVAL_MS = 4;
@@ -111,6 +114,7 @@ static void mdxf_thread_start() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
         while (MDXF_THREAD_RUNNING.load(std::memory_order_acquire)) {
+            // Refresh both rings without rereading bindings
             mdxf_poll(false);
             std::this_thread::sleep_for(THREAD_PERIOD);
         }
@@ -228,6 +232,7 @@ static uint64_t __cdecl ac_io_mdxf_get_control_status_buffer(int node, void *out
             return error_ret;
         }
         
+        // Read one row under this player's ring lock
         std::lock_guard<std::mutex> lock(*mutex);
         
         const uint8_t start_index = (head_in == 0xFF) ? *head : head_in;
@@ -296,18 +301,25 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
 
     // Dance Dance Revolution
     if (avs::game::is_model("MDX")) {
-        // Marks this module as actively being used, allowing this function to be called from other sources
+        // Initialize the input path on the first P4 update
         if (source == ARKMDXP4_POLL) {
+            // Avoid another exchange once MDXF is active
             if (!IS_MDXF_ACTIVE.load() && !IS_MDXF_ACTIVE.exchange(true)) {
                 log_debug("mdxf", "initializing mdxf I/O support");
+
+                // Request DirectHID setup on the input window
                 if (RI_MGR) {
                     RI_MGR->enable_mdxf_direct_input();
                 }
+
+                // Start the filler immediately in thread mode
                 if (acio::MDXF_BUFFER_FILL_MODE == acio::MDXFBufferFillMode::THREAD_MODE) {
                     IS_THREAD_NEEDED = true;
                     mdxf_thread_start();
                 }
             }
+
+            // Count P4 updates until auto mode is decided
             if (acio::MDXF_BUFFER_FILL_MODE == acio::MDXFBufferFillMode::AUTO_MODE) {
                 count_calls_from_game();
             }
@@ -319,6 +331,7 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
         uint64_t *prev_time = nullptr;
         std::mutex* mutex = nullptr;
         
+        // Select this player's ring and mutex
         switch (node) {
             case 17:
             case 25:
@@ -374,9 +387,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
         
         uint16_t current_state;
         
-        // Only call getState() if called externally when actual input events happen, otherwise use previous known state
+        // Read bindings only for external polls
         if (source == EXTERNAL_POLL) {
-            // get buttons
+            // Evaluate all four panels before locking the ring
             auto &buttons = games::ddr::get_buttons();
             uint8_t up_down = 0;
             uint8_t left_right = 0;
@@ -396,14 +409,15 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             current_state = (uint16_t(up_down) << 8) | left_right;
         }
 
+        // Lock the player's ring through the final write
         std::lock_guard<std::mutex> lock(*mutex);
-        // A filler must copy the latest committed state, even if it had to wait.
+        // Read the last committed state after the filler gets the lock
         if (source != EXTERNAL_POLL) current_state = *prev_state;
 
         const bool has_state_changed = *prev_state != current_state;
         const bool has_time_changed = *prev_time < current_time;
         
-        // If state hasn't changed and either the update was triggered externally or the time hasn't changed, then don't advance head pointer or write a new entry
+        // Skip unchanged input or a filler with no newer tick
         if (!has_state_changed && (source == EXTERNAL_POLL || !has_time_changed)) {
             return true;
         }
@@ -425,7 +439,7 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             start_time = min_time;
         }
         
-        // Don't backfill entries if called externally or if a separate thread is being used to fill auxiliary entries
+        // Write a single row for external polls or thread mode
         if (source == EXTERNAL_POLL || IS_THREAD_NEEDED) {
             start_time = stop_time - 1;
         }
@@ -433,7 +447,7 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
         uint64_t time = start_time;
         uint16_t state = *prev_state;
         
-        // Backfill entries a fixed interval apart from each other between prev_time and current_time
+        // Backfill the last state at 4 ms intervals
         while (time < stop_time) {
             // Advance head pointer
             *head = (*head + 1) % STATUS_BUFFER_NUM_ENTRIES;
@@ -444,7 +458,7 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             
             time += BACKFILL_INTERVAL_MS;
             
-            // If the stop time is reached, then write current_time and current_state instead for this final iteration
+            // Use the requested state and time for the final row
             const bool isEdge = (time >= stop_time);
             if (isEdge) {
                 state = current_state;
@@ -467,17 +481,20 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
     return true;
 }
 
+// Update the requested node on each P4 call
 static bool __cdecl ac_io_mdxf_update_control_status_buffer(int node) {
     return ac_io_mdxf_update_control_status_buffer_impl(node, ARKMDXP4_POLL, arkGetTickTime64());
 }
 
-// Used for triggering updates of the controller states from outside arkmdxp4.dll main refresh loop (i.e. within rawinput.cpp on controller events)
+// Update both players on input or a filler tick
 void mdxf_poll(bool isExternal) {
     if (IS_MDXF_ACTIVE) {
         const MDXFPollSource source = isExternal ? EXTERNAL_POLL : INTERNAL_POLL;
-        // Serialize binding evaluation through publication across both input threads.
+        // Serialize both external updates from binding reads through publication
         std::unique_lock<std::mutex> guard(EXTERNAL_POLL_MUTEX, std::defer_lock);
         if (isExternal) guard.lock();
+
+        // Use one game tick for both players
         const uint64_t call_time_ms = arkGetTickTime64();
         ac_io_mdxf_update_control_status_buffer_impl(17, source, call_time_ms);
         ac_io_mdxf_update_control_status_buffer_impl(18, source, call_time_ms);

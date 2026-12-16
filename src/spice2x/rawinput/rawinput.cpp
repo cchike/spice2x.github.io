@@ -71,12 +71,15 @@ void rawinput::set_midi_algorithm(rawinput::MidiNoteAlgorithm new_algo) {
 
 namespace rawinput {
 
+    // Report a takeover or read failure to the window
     static constexpr UINT WM_DIRECT_INPUT_CHANGED = WM_APP + 2;
+
+    // Request reader setup on the first P4 update
     static constexpr UINT WM_ENABLE_MDXF_DIRECT_INPUT = WM_APP + 1;
 }
 
 static void update_input_rate(rawinput::Device &device, double input_time) {
-    // update hz
+    // Ignore intervals of 100 us or less for the rate estimate
     double diff_time = input_time - device.input_time;
     if (diff_time > 0.0001) {
         device.input_hz = 1.f / diff_time;
@@ -86,7 +89,7 @@ static void update_input_rate(rawinput::Device &device, double input_time) {
 }
 
 static void parse_hid_report(rawinput::Device &device, BYTE *report, DWORD size, double input_time) {
-    // buttons
+    // Decode all HID button groups on each report
     for (size_t cap_num = 0; cap_num < device.hidInfo->button_caps_list.size(); cap_num++) {
         auto &button_caps = device.hidInfo->button_caps_list[cap_num];
         auto &button_states = device.hidInfo->button_states[cap_num];
@@ -124,6 +127,8 @@ static void parse_hid_report(rawinput::Device &device, BYTE *report, DWORD size,
                 new_states[usage] = true;
             }
         }
+
+        // Stamp releases in button_down and presses in button_up
         for (int button_num = 0; button_num < button_count; button_num++) {
             if (!new_states[button_num] && button_states[button_num]) {
                 device.updated = true;
@@ -137,7 +142,7 @@ static void parse_hid_report(rawinput::Device &device, BYTE *report, DWORD size,
         }
     }
 
-    // analogs
+    // Decode analog values even if no panel changed
     for (auto cap_num = 0; cap_num < device.hidInfo->caps.NumberInputValueCaps; cap_num++) {
         auto &value_caps = device.hidInfo->value_caps_list[cap_num];
 
@@ -215,45 +220,60 @@ static void parse_hid_report(rawinput::Device &device, BYTE *report, DWORD size,
 }
 
 void rawinput::RawInputManager::enable_mdxf_direct_input() {
+    // Queue setup on the input window thread
     PostMessage(input_hwnd, WM_ENABLE_MDXF_DIRECT_INPUT, 0, 0);
 }
 
 namespace rawinput {
 
-    // The input window owns the device list. It joins this worker before a
-    // rescan can invalidate either pointer. Only the worker touches the reads.
+    // Service 1P and 2P on one worker
+    // Stop it before a rescan can invalidate Device pointers
     struct DirectHidInput {
+        // Keep one outstanding read per bound joystick
         struct Board {
             Device *device = nullptr;
             HANDLE file = INVALID_HANDLE_VALUE;
             OVERLAPPED read {};
             std::vector<BYTE> report;
             fsr_gate::Gate gate;
+
+            // Publish ownership after the first complete read
             std::atomic<bool> active{false};
+
+            // Track reads that still need a result
             bool pending = false;
 
+            // Open this side for overlapped reads
             bool open(Device &source) {
                 file = CreateFile(source.name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
                 if (file == INVALID_HANDLE_VALUE) return false;
+
+                // Give this board its own completion event
                 read.hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
                 if (!read.hEvent) {
                     CloseHandle(file);
                     file = INVALID_HANDLE_VALUE;
                     return false;
                 }
+
+                // Allocate one reusable HID report buffer
                 report.resize(source.hidInfo->caps.InputReportByteLength);
                 device = &source;
                 return true;
             }
 
+            // Queue the first read or replace a completed one
             bool submit() {
                 DWORD bytes;
+
+                // Accept immediate and pending completions
                 pending = ReadFile(file, report.data(), static_cast<DWORD>(report.size()), &bytes, &read)
                         || GetLastError() == ERROR_IO_PENDING;
                 return pending;
             }
 
+            // Finish pending I/O before freeing the buffer
             ~Board() {
                 if (pending) {
                     CancelIoEx(file, &read);
@@ -265,6 +285,7 @@ namespace rawinput {
             }
         };
 
+        // Use slot 0 for 1P and slot 1 for 2P
         Board boards[2];
         HWND window;
         HANDLE stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -272,6 +293,7 @@ namespace rawinput {
 
         explicit DirectHidInput(HWND hwnd) : window(hwnd) {}
 
+        // Stop the worker before destroying the boards
         ~DirectHidInput() {
             if (worker.joinable()) {
                 SetEvent(stop);
@@ -280,6 +302,7 @@ namespace rawinput {
             if (stop) CloseHandle(stop);
         }
 
+        // Report ownership only for active boards
         bool owns(const Device &device) const {
             for (const auto &board : boards) {
                 if (board.device == &device) return board.active.load();
@@ -287,42 +310,60 @@ namespace rawinput {
             return false;
         }
 
+        // Release this board and request RawInput fallback
         void fallback(Board &board) {
             board.active = false;
             log_warning("rawinput", "DirectHID read failed for {}, using RawInput", board.device->name);
             PostMessage(window, WM_DIRECT_INPUT_CHANGED, 0, 0);
         }
 
+        // Process one signaled read on the worker
         bool receive(Board &board) {
             DWORD bytes = 0;
+
+            // Collect the result without waiting again
             const bool complete = GetOverlappedResult(board.file, &board.read, &bytes, FALSE);
             board.pending = false;
+
+            // Reject failed or incomplete reports
             if (!complete || bytes != board.report.size()) return false;
 
+            // Timestamp the completion before taking the device lock
             const double input_time = get_performance_seconds();
             auto &device = *board.device;
             bool poll;
             {
+                // Decode and check the same locked sample
                 std::lock_guard<std::mutex> lock(*device.mutex);
                 update_input_rate(device, input_time);
                 parse_hid_report(device, board.report.data(), bytes, input_time);
                 poll = board.gate.after_decode(device, input_time);
+
+                // Claim the board under the same lock as WM_INPUT
                 if (!board.active) {
                     board.active = true;
                     PostMessage(window, WM_DIRECT_INPUT_CHANGED, 0, 0);
                 }
             }
-            // Rearm as soon as the decoder releases the report buffer.
+            // Queue the next read before MDXF can block
             const bool queued = board.submit();
+
+            // Recheck both players outside the device lock
             if (poll) mdxf_poll(true);
             return queued;
         }
 
+        // Service all opened boards on one thread
         void run() {
+            // Request time-critical priority once per worker
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+            // Reserve the first wait slot for shutdown
             HANDLE events[3] = {stop};
             Board *ready[3] = {};
             DWORD count = 1;
+
+            // Arm each opened board before waiting
             for (auto &board : boards) {
                 if (!board.device) continue;
                 if (!board.submit()) {
@@ -333,20 +374,25 @@ namespace rawinput {
                 ready[count++] = &board;
             }
 
+            // Wait for shutdown or either board's next report
             while (count > 1) {
                 const DWORD index = WaitForMultipleObjects(count, events, FALSE, INFINITE);
                 if (index == WAIT_OBJECT_0) break;
+
+                // Release all remaining boards if the wait fails
                 if (index >= count) {
                     for (DWORD i = 1; i < count; ++i) fallback(*ready[i]);
                     break;
                 }
+
+                // Remove only the failed board from the wait set
                 if (!receive(*ready[index])) {
                     fallback(*ready[index]);
                     --count;
                     events[index] = events[count];
                     ready[index] = ready[count];
                 } else if (count == 3 && index == 1) {
-                    // Lowest signaled index wins. Give the other board the next tie.
+                    // Give the other board the lower wait index on ties
                     std::swap(events[1], events[2]);
                     std::swap(ready[1], ready[2]);
                 }
@@ -355,18 +401,24 @@ namespace rawinput {
     };
 }
 
+// Match the current device list to the DDR bindings
 void rawinput::RawInputManager::start_direct_input() {
+    // Keep RawInput if stop event creation fails
     auto reader = std::make_unique<DirectHidInput>(input_hwnd);
     if (!reader->stop) {
         log_warning("rawinput", "DirectHID stop event creation failed, using RawInput");
         return;
     }
     bool opened = false;
+
+    // Try each eligible joystick against the unfilled sides
     for (auto &device : devices) {
         if (device.type != HID || !device.hidInfo->direct_input_candidate) continue;
         for (unsigned side = 0; side < 2; ++side) {
             auto &board = reader->boards[side];
             if (board.device || !board.gate.bind(device, side)) continue;
+
+            // Open one handle for the matched side
             if (board.open(device)) {
                 log_info("rawinput", "DirectHID opened P{} {} ({}-byte input)", side + 1, device.name, board.report.size());
                 opened = true;
@@ -376,6 +428,8 @@ void rawinput::RawInputManager::start_direct_input() {
             break;
         }
     }
+
+    // Start one worker for all opened boards
     if (!opened) return;
     try {
         reader->worker = std::thread(&DirectHidInput::run, reader.get());
@@ -385,8 +439,9 @@ void rawinput::RawInputManager::start_direct_input() {
     }
 }
 
+// Recheck registration on startup or ownership changes
 void rawinput::RawInputManager::update_joystick_registration() {
-    // Windows registers this entire usage, including non-FSR joysticks.
+    // Keep RawInput if any joystick still needs it
     bool needed = !direct_input;
     for (auto &device : devices) {
         if (device.type != HID) continue;
@@ -396,10 +451,15 @@ void rawinput::RawInputManager::update_joystick_registration() {
             break;
         }
     }
+
+    // Skip the Windows call if coverage is unchanged
     if (needed == joystick_registered) return;
+
+    // Pass a null target when removing the joystick usage
     RAWINPUTDEVICE joystick {1, 4, needed ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
             needed ? input_hwnd : nullptr};
     if (RegisterRawInputDevices(&joystick, 1, sizeof(joystick))) {
+        // Remember only successful registration changes
         joystick_registered = needed;
         log_info("rawinput", "Joystick RawInput {}", needed ? "registered" : "removed");
     } else {
@@ -429,6 +489,7 @@ rawinput::RawInputManager::~RawInputManager() {
 }
 
 void rawinput::RawInputManager::stop_input() {
+    // Shut the reader down on the window thread
     if (input_thread) {
         input_hwnd_destroy();
     }
@@ -481,12 +542,14 @@ void rawinput::RawInputManager::input_hwnd_create() {
                 this
         );
 
+        // Dispatch window messages independently of HID reads
         MSG msg;
         while (GetMessage(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
 
+        // Join the reader before removing input registrations
         direct_input.reset();
         devices_unregister();
         if (IsWindow(this->input_hwnd)) {
@@ -1085,6 +1148,8 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             // generate HID info
             new_device.hidInfo = new DeviceHIDInfo();
             new_device.hidInfo->handle = hid_handle;
+
+            // Consider only 1209:B196 input joysticks
             new_device.hidInfo->direct_input_candidate = hid_vid == 0x1209 && hid_pid == 0xB196
                     && caps.UsagePage == 1 && caps.Usage == 4 && caps.InputReportByteLength != 0;
             new_device.hidInfo->caps = caps;
@@ -1129,7 +1194,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
             // carry over old device ID
             new_device.id = prev_device.id;
 
-            // destruct and replace
+            // Replace the device before selecting DirectHID boards
             this->devices_destruct(&prev_device);
             prev_device = new_device;
 
@@ -1142,7 +1207,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
         }
     }
 
-    // add device to list
+    // Defer binding until the device list is complete
     auto &added_device = this->devices.emplace_back(new_device);
     if (log) {
         log_info("rawinput", "added device: {} / {}", added_device.desc, added_device.name);
@@ -1647,6 +1712,7 @@ void rawinput::RawInputManager::devices_register() {
         log_warning("rawinput", "failed to register mouse events: {}", GetLastError());
     }
 
+    // Register joystick input until DirectHID takes ownership
     update_joystick_registration();
 
     // register gamepad
@@ -1700,6 +1766,7 @@ void rawinput::RawInputManager::devices_unregister() {
     mouse_device.hwndTarget = this->input_hwnd;
     RegisterRawInputDevices(&mouse_device, 1, sizeof(mouse_device));
 
+    // Remove joystick input and clear registration state
     RAWINPUTDEVICE joystick {1, 4, RIDEV_REMOVE, nullptr};
     RegisterRawInputDevices(&joystick, 1, sizeof(joystick));
     joystick_registered = false;
@@ -1751,7 +1818,7 @@ void rawinput::RawInputManager::devices_destruct(Device *device, bool log) {
         log_info("rawinput", "destroying device: {} / {}", device->desc, device->name);
     }
 
-    // mark as destroyed
+    // Mark the device unavailable before notifying listeners
     auto device_type = device->type;
     device->type = DESTROYED;
 
@@ -1821,6 +1888,8 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
+
+        // Start DirectHID once on the first MDXF request
         case WM_ENABLE_MDXF_DIRECT_INPUT: {
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
             if (!ref->direct_input_enabled) {
@@ -1829,6 +1898,8 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
             }
             return 0;
         }
+
+        // Recheck all joysticks on takeover or fallback
         case WM_DIRECT_INPUT_CHANGED: {
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
             ref->update_joystick_registration();
@@ -1874,9 +1945,9 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                 // get input time
                 const auto input_time = get_performance_seconds();
 
-                // lock device
+                // Check the handoff under the same lock as receive()
                 device.mutex->lock();
-                // The first completed direct read changes ownership under this same lock.
+                // Skip the duplicate report and its MDXF poll
                 if (ref->direct_input && ref->direct_input->owns(device)) {
                     device.mutex->unlock();
                     return DefWindowProc(hWnd, msg, wparam, lParam);
@@ -2064,6 +2135,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                         // get HID data
                         auto &data_hid = data->data.hid;
 
+                        // Decode only the first report in this RawInput message
                         parse_hid_report(device, data_hid.bRawData, data_hid.dwSizeHid, input_time);
 
                         break;
@@ -2079,7 +2151,7 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
                 break;
             }
             
-            // update controller state ring buffers (DDR/MDXF)
+            // Poll MDXF once per unclaimed WM_INPUT message
             mdxf_poll(true);
 
             // call the default window handler for cleanup
@@ -2093,14 +2165,17 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
             // call hotplug manager
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
             if (ref != nullptr && ref->hotplug != nullptr) {
-                // The HID and MIDI scans can replace devices or grow the device vector.
+                // Stop the worker before device pointers can change
                 const bool rescan = ref->direct_input_enabled && (wparam == DBT_DEVNODES_CHANGED ||
                         wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE);
                 if (rescan) {
+                    // Restore joystick RawInput before rescanning
                     ref->direct_input.reset();
                     ref->update_joystick_registration();
                 }
                 const auto result = ref->hotplug->WndProc(hWnd, msg, wparam, lParam);
+
+                // Rebind both sides after the rescan
                 if (rescan) ref->start_direct_input();
                 return result;
             }
