@@ -6,6 +6,7 @@
 #include "launcher/launcher.h"
 #include "rawinput/rawinput.h"
 #include "util/logging.h"
+#include "rawinput/fsr_dual.h"
 #include "util/utils.h"
 #include <atomic>
 #include <mutex>
@@ -396,7 +397,11 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             current_state = (uint16_t(up_down) << 8) | left_right;
         }
 
+        // Measure the ring lock separately for each player
+        auto *record = fsr_dual::current;
+        const auto ring_start = record ? fsr_dual::now() : 0;
         std::lock_guard<std::mutex> lock(*mutex);
+        if (record) record->ring_wait[mutex == &MUTEX_P2] = fsr_dual::elapsed(ring_start);
         // A filler must copy the latest committed state, even if it had to wait.
         if (source != EXTERNAL_POLL) current_state = *prev_state;
 
@@ -457,6 +462,9 @@ static bool __cdecl ac_io_mdxf_update_control_status_buffer_impl(int node, MDXFP
             
             // Write game time
             *(uint64_t*)&buffer_entry[0x18] = time;
+            // Record changed rows while the player lock is held
+            if (isEdge && has_state_changed && source == EXTERNAL_POLL)
+                fsr_dual::changed(mutex == &MUTEX_P2, *head, state, time);
         }
         
         *prev_state = current_state;
@@ -477,7 +485,13 @@ void mdxf_poll(bool isExternal) {
         const MDXFPollSource source = isExternal ? EXTERNAL_POLL : INTERNAL_POLL;
         // Serialize binding evaluation through publication across both input threads.
         std::unique_lock<std::mutex> guard(EXTERNAL_POLL_MUTEX, std::defer_lock);
-        if (isExternal) guard.lock();
+        // Time contention between the reader and input window
+        if (isExternal) {
+            auto *record = fsr_dual::current;
+            const auto start = record ? fsr_dual::now() : 0;
+            guard.lock();
+            if (record) record->external_wait = fsr_dual::elapsed(start);
+        }
         const uint64_t call_time_ms = arkGetTickTime64();
         ac_io_mdxf_update_control_status_buffer_impl(17, source, call_time_ms);
         ac_io_mdxf_update_control_status_buffer_impl(18, source, call_time_ms);
